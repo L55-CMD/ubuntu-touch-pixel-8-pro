@@ -61,10 +61,15 @@ Verified on the current release (v1.0, kernel r8 baseline `known-good-r8-2026112
 
 ## Known issues
 
-- **First boot after flashing can rarely show a black screen** (defect #17):
-  the system is up behind it — force a restart (`Power + Volume Up`, or
-  `adb reboot` from recovery-adjacent states) and it boots normally from
-  then on.
+- **Black screen on some boots or after suspend/resume cycles** (defect #17):
+  the system is up behind it. Boot-time cases are traced to `device-hacks`
+  restarting `hwservicemanager`, whose init `onrestart` class-restarts the
+  display HAL under Lomiri; a pre-init VINTF fragment fix is under validation.
+  Until it lands in a release, force a restart (`Power + Volume Up`) or
+  restart `lightdm` to recover.
+- **v1.0 normal-image limitations:** the pinned v1.0 normal build lacks the
+  urfkill wait drop-in and the Wi-Fi/BT `systemd-sleep` quiesce hooks (they were
+  debug-overlay-only) and predates post-v1.0 fixes #20 and #22.
 - Occasional spontaneous reboots under investigation (defect #8 — no
   reproduction in recent testing).
 - Wi-Fi resume after suspend relies on a quiesce/auto-heal workaround

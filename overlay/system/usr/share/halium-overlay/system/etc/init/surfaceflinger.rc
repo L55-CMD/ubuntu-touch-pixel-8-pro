@@ -1,8 +1,11 @@
-service surfaceflinger /system/bin/surfaceflinger
+# Dummy no-op service: halium-overlay ships a non-executable placeholder at
+# system/bin/surfaceflinger. Vendor hwc3-pixel.rc explicitly restarts
+# surfaceflinger by name; exit 0 once (oneshot) without onrestart bouncing
+# zygote and without triggering an EACCES/127 crash-restart loop. Real SF
+# stays disabled so it cannot auto-start with class animation.
+service surfaceflinger /system/bin/sh -c "exit 0"
     class core animation
     user system
     group graphics drmrpc readproc
-    capabilities SYS_NICE
-    onrestart restart --only-if-running zygote
-    task_profiles HighPerformance
+    oneshot
     disabled

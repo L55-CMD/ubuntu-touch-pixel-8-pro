@@ -487,12 +487,19 @@ mountroot() {
 	# Husky user-signal helpers are set up AFTER the module loop (drivers
 	# do not exist yet at mountroot-start).
 	echo "QL: mountroot-start" > /dev/pmsg0 2>/dev/null || true
-	# Arm the hung-task detector so a stuck boot self-panics (panic=10)
-	# instead of hanging forever - a clean panic preserves pstore, a hard
-	# button-reset destroys it.
-	echo 60 > /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true
-	echo 1 > /proc/sys/kernel/hung_task_panic 2>/dev/null || true
-	{ echo "QL: hung_task_panic=$(cat /proc/sys/kernel/hung_task_panic 2>&1) timeout=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>&1)"; } > /dev/pmsg0 2>/dev/null || true
+	# /husky-debug-initrd is packed into the initrd root only by debug builds
+	# (stage_variant_overlays). Normal boots must never self-panic on hung
+	# tasks and match container init.rc (hung_task_timeout_secs=0).
+	if [ -f /husky-debug-initrd ]; then
+		# Arm the hung-task detector so a stuck boot self-panics (panic=10)
+		# instead of hanging forever - a clean panic preserves pstore.
+		echo 60 > /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true
+		echo 1 > /proc/sys/kernel/hung_task_panic 2>/dev/null || true
+		{ echo "QL: hung_task_panic=$(cat /proc/sys/kernel/hung_task_panic 2>&1) timeout=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>&1)"; } > /dev/pmsg0 2>/dev/null || true
+	else
+		echo 0 > /proc/sys/kernel/hung_task_panic 2>/dev/null || true
+		echo 0 > /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true
+	fi
 	pre_mountroot
 	qlprog "mountroot-entry"
 
@@ -527,7 +534,9 @@ mountroot() {
 		done
 	}
 	echo "QL: vib=$QLVIB bl=$QLBL" > /dev/pmsg0 2>/dev/null || true
-	qlsig 2
+	if [ -f /husky-debug-initrd ]; then
+		qlsig 2
+	fi
 	# If no UDC appeared, the phy probe likely deferred on pd-hsi0 and
 	# nothing retried it (stock zuma defer race): bounce the phy module.
 	if [ -z "$(ls /sys/class/udc/ 2>/dev/null)" ]; then
@@ -652,25 +661,27 @@ mountroot() {
 	# walk through printk-wedge territory.
 	tell_kmsg() { qlprog "kmsg: $*"; }
 
-	# husky: post-wedge forensics watchdog.  If the boot wedges after this
-	# point, at +25s this dumps dmesg, all task states and ALL KERNEL
-	# STACKS to the flash blackbox -- naming the stuck task and its stack.
-	( sleep 25
-	  echo "QL WATCHDOG-FIRE uptime=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null
-	  {
-	    echo "=== QL WATCHDOG $(date -u +%H:%M:%S) uptime=$(cut -d' ' -f1 /proc/uptime) ==="
-	    echo "--- kernel stacks ---"
-	    for t in /proc/[0-9]*; do
-	      echo "[${t}] $(cat $t/comm 2>/dev/null) state=$(awk '/^State:/{print $2}' $t/status 2>/dev/null)"
-	      cat $t/stack 2>/dev/null
-	    done
-	    echo "--- tasks ---"
-	    ps
-	    echo "--- dmesg tail ---"
-	    dmesg | tail -200
-	  } >> /tmpmnt/husky-blackbox.log 2>/dev/null
-	  echo "QL WATCHDOG-DONE" > /dev/pmsg0 2>/dev/null ) &
-	( sleep 60; echo "QL WATCHDOG2-ALIVE uptime=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null ) &
+	if [ -f /husky-debug-initrd ]; then
+		# husky: debug-only post-wedge forensics watchdog. If the boot wedges
+		# after this point, at +25s this dumps dmesg, all task states and ALL
+		# KERNEL STACKS to the flash blackbox.
+		( sleep 25
+		  echo "QL WATCHDOG-FIRE uptime=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null
+		  {
+		    echo "=== QL WATCHDOG $(date -u +%H:%M:%S) uptime=$(cut -d' ' -f1 /proc/uptime) ==="
+		    echo "--- kernel stacks ---"
+		    for t in /proc/[0-9]*; do
+		      echo "[${t}] $(cat $t/comm 2>/dev/null) state=$(awk '/^State:/{print $2}' $t/status 2>/dev/null)"
+		      cat $t/stack 2>/dev/null
+		    done
+		    echo "--- tasks ---"
+		    ps
+		    echo "--- dmesg tail ---"
+		    dmesg | tail -200
+		  } >> /tmpmnt/husky-blackbox.log 2>/dev/null
+		  echo "QL WATCHDOG-DONE" > /dev/pmsg0 2>/dev/null ) &
+		( sleep 60; echo "QL WATCHDOG2-ALIVE uptime=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null ) &
+	fi
 
 	# setup super partition if exists
 	if [ -n "/dev/disk/by-partlabel/super" ]; then

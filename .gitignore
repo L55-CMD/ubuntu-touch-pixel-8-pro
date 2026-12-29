@@ -3,4 +3,6 @@
 /out
 /workdir
 /images
+__pycache__/
+*.py[cod]
 

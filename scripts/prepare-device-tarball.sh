@@ -69,20 +69,12 @@ tar -C "${repo_root}" \
     --exclude=artifacts \
     -cf - . | tar -C "${port_tree}" -xf -
 
+# shellcheck disable=SC1091
+# shellcheck source=scripts/build-helpers.sh
+source "${repo_root}/scripts/build-helpers.sh"
+
 build_variant="${HUSKY_BUILD_VARIANT:-normal}"
-case "${build_variant}" in
-    normal)
-        ;;
-    debug)
-        if [ -d "${repo_root}/overlay-debug" ]; then
-            cp -a "${repo_root}/overlay-debug/." "${port_tree}/overlay/"
-        fi
-        ;;
-    *)
-        echo "Unknown HUSKY_BUILD_VARIANT '${build_variant}'" >&2
-        exit 64
-        ;;
-esac
+stage_variant_overlays "${repo_root}" "${port_tree}" "${build_variant}"
 
 dtb_img="$(find "${kernel_dir}" -type f -name 'dtb.img' | head -n 1)"
 if [ -z "${dtb_img}" ]; then
@@ -93,10 +85,6 @@ fi
 if [ -n "${deviceinfo_bootimg_prebuilt_dtb:-}" ]; then
     cp -f "${dtb_img}" "${port_tree}/${deviceinfo_bootimg_prebuilt_dtb}"
 fi
-
-# shellcheck disable=SC1091
-# shellcheck source=scripts/build-helpers.sh
-source "${repo_root}/scripts/build-helpers.sh"
 
 download_verified() {
     local url="$1"
