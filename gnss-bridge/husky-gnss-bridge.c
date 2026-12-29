@@ -31,6 +31,8 @@
 #include <gbinder/gbinder_reader.h>
 #include <gbinder/gbinder_writer.h>
 
+#include "gnss_nmea.h"
+
 /* ---- AIDL constants (android.hardware.gnss, Android 16) ---- */
 
 #define IGnss_IFACE "android.hardware.gnss.IGnss"
@@ -79,6 +81,25 @@ static int g_synth_enabled = 0; /* becomes 1 if no HAL NMEA within SYNTH_DELAY_S
 #define SYNTH_DELAY_S 15
 #define NMEA_WATCHDOG_S 30
 
+/* SV status state (callbacks dispatched via gbinder; same threading model as
+ * the existing g_pty_master / g_last_nmea globals). */
+#define MAX_SV 128
+#define SV_NMEA_SUPPRESS_S 5.0
+#define SV_LOG_INTERVAL_S 5.0
+static GnssSvInfo g_svs[MAX_SV];
+static size_t g_sv_count = 0;
+static int g_sv_total = 0;
+static int g_used_sats_count = 0;
+static double g_hal_last_gsv_t = 0.0; /* monotonic seconds; 0 = never seen */
+static double g_hal_last_gsa_t = 0.0;
+
+static double monotonic_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 static void logmsg(const char* fmt, ...)
 {
     va_list ap;
@@ -96,7 +117,7 @@ static void nmea_emit(const char* sentence)
     /* sentence without trailing CRLF; add checksum if caller left none */
     if (g_pty_master < 0)
         return;
-    char buf[128];
+    char buf[192];
     int n = snprintf(buf, sizeof(buf) - 2, "%s\r\n", sentence);
     if (n <= 0)
         return;
@@ -150,30 +171,34 @@ static void synth_from_location(const GnssLocationFields* f)
     snprintf(out, sizeof(out), "$%s*%02X", body, nmea_cksum(body));
     nmea_emit(out);
 
-    /* $GPGGA */
+    /* $GPGGA — honest fix quality / satellite count from CB_svStatus */
+    int fix_q = (g_used_sats_count > 0) ? 1 : 0;
+    int num_sv = g_used_sats_count > 12 ? 12 : g_used_sats_count;
     snprintf(body, sizeof(body),
-        "GPGGA,%02d%02d%02d.00,%02d%07.4f,%c,%03d%07.4f,%c,1,08,0.9,%.1f,M,,M,,",
+        "GPGGA,%02d%02d%02d.00,%02d%07.4f,%c,%03d%07.4f,%c,%d,%02d,1.5,%.1f,M,,M,,",
         tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
         (int)floor(alat), mlat, latdir,
         (int)floor(alon), mlon, londir,
-        f->alt);
+        fix_q, num_sv, f->alt);
     snprintf(out, sizeof(out), "$%s*%02X", body, nmea_cksum(body));
     nmea_emit(out);
 }
 
 
-/* Skip the interface token gbinder leaves at the head of the request:
- * int32 strict-policy, int32 worksource, int32 token magic, String16 iface */
-static void skip_token(GBinderReader* reader)
-{
-    gint32 dummy;
-    gbinder_reader_read_int32(reader, &dummy);
-    gbinder_reader_read_int32(reader, &dummy);
-    gbinder_reader_read_int32(reader, &dummy);
-    gbinder_reader_skip_string16(reader);
-}
+/* NOTE: Do NOT re-skip token/header on a reader from
+ * gbinder_remote_request_init_reader: libgbinder already consumes the RPC
+ * header (self->header_size) in gbinder_remote_request_set_data, so the
+ * reader cursor is ALREADY at method payload offset 0. Double-skipping
+ * previously caused garbage CB_location fields and a SIGSEGV inside
+ * libgbinder's read_nullable_string16_utf16 on real satellite loads. */
 
 /* ---- IGnssCallback handler ---- */
+
+static void emit_sv_nmea(void* ctx, const char* sentence)
+{
+    (void)ctx;
+    nmea_emit(sentence);
+}
 
 static GBinderLocalReply* gnss_cb_handler(
     GBinderLocalObject* obj,
@@ -185,7 +210,6 @@ static GBinderLocalReply* gnss_cb_handler(
 {
     (void)user_data;
     GBinderReader reader;
-    logmsg("cb code=%u flags=%x", code, flags);
 
     switch (code) {
     case CB_nmea: {
@@ -224,6 +248,16 @@ static GBinderLocalReply* gnss_cb_handler(
                         if (l > 0) {
                             g_nmea_count++;
                             g_last_nmea = time(NULL);
+                            /* Track live HAL GSV/GSA to avoid duplicate
+                             * synthesized sentences while HAL NMEA is active. */
+                            if (l >= 7 && buf[0] == '$'
+                                    && (buf[6] == ',' || buf[6] == '*')) {
+                                double now = monotonic_s();
+                                if (buf[3] == 'G' && buf[4] == 'S' && buf[5] == 'V')
+                                    g_hal_last_gsv_t = now;
+                                else if (buf[3] == 'G' && buf[4] == 'S' && buf[5] == 'A')
+                                    g_hal_last_gsa_t = now;
+                            }
                             static int flog = 0;
                             if (flog < 5) {
                                 flog++;
@@ -243,26 +277,32 @@ static GBinderLocalReply* gnss_cb_handler(
         gbinder_remote_request_init_reader(req, &reader);
         {
             gint32 present = 0, size = 0;
-            skip_token(&reader);
-            gbinder_reader_read_int32(&reader, &present); /* non-null marker */
-            gbinder_reader_read_int32(&reader, &size);    /* parcelable size */
-            double dtmp;
-            float ftmp;
-            gbinder_reader_read_int32(&reader, &f.flags);
-            gbinder_reader_read_double(&reader, &f.lat);
-            gbinder_reader_read_double(&reader, &f.lon);
-            gbinder_reader_read_double(&reader, &f.alt);
-            gbinder_reader_read_double(&reader, &dtmp); f.speed = (float)dtmp;
-            gbinder_reader_read_double(&reader, &dtmp); f.bearing = (float)dtmp;
-            gbinder_reader_read_double(&reader, &dtmp); f.hacc = (float)dtmp;
-            gbinder_reader_read_double(&reader, &dtmp); /* vAcc */
-            gbinder_reader_read_double(&reader, &dtmp); /* sAcc */
-            gbinder_reader_read_double(&reader, &dtmp); /* bAcc */
-            (void)ftmp;
+            double dtmp = 0.0;
             gint64 tms = 0;
-            gbinder_reader_read_int64(&reader, &tms);
-            f.time_ms = tms;
-            f.valid = 1;
+            gboolean ok = gbinder_reader_read_int32(&reader, &present);
+            ok = gbinder_reader_read_int32(&reader, &size) && ok;
+            /* parcelable_size includes its own int32 and must cover through
+             * timestampMillis (88 bytes from size field start). */
+            if (ok && present == 1 && size >= 88 && size <= 512 && (size & 3) == 0) {
+                ok = gbinder_reader_read_int32(&reader, &f.flags);
+                ok = gbinder_reader_read_double(&reader, &f.lat) && ok;
+                ok = gbinder_reader_read_double(&reader, &f.lon) && ok;
+                ok = gbinder_reader_read_double(&reader, &f.alt) && ok;
+                ok = gbinder_reader_read_double(&reader, &dtmp) && ok; f.speed = (float)dtmp;
+                ok = gbinder_reader_read_double(&reader, &dtmp) && ok; f.bearing = (float)dtmp;
+                ok = gbinder_reader_read_double(&reader, &dtmp) && ok; f.hacc = (float)dtmp;
+                ok = gbinder_reader_read_double(&reader, &dtmp) && ok; /* vAcc */
+                ok = gbinder_reader_read_double(&reader, &dtmp) && ok; /* sAcc */
+                ok = gbinder_reader_read_double(&reader, &dtmp) && ok; /* bAcc */
+                ok = gbinder_reader_read_int64(&reader, &tms) && ok;
+                if (ok) {
+                    f.time_ms = tms;
+                    if (isfinite(f.lat) && isfinite(f.lon)
+                            && f.lat >= -90.0 && f.lat <= 90.0
+                            && f.lon >= -180.0 && f.lon <= 180.0)
+                        f.valid = 1;
+                }
+            }
         }
         if (f.valid) {
             logmsg("location: %.6f %.6f alt=%.1f acc=%.1f",
@@ -275,17 +315,45 @@ static GBinderLocalReply* gnss_cb_handler(
     case CB_status: {
         guint32 st = 99;
         gbinder_remote_request_init_reader(req, &reader);
-        skip_token(&reader);
-        gbinder_reader_read_uint32(&reader, &st);
-        logmsg("gnss status: %u", st);
+        if (gbinder_reader_read_uint32(&reader, &st))
+            logmsg("gnss status: %u", st);
         break;
     }
     case CB_svStatus: {
-        gint32 n = 0;
         gbinder_remote_request_init_reader(req, &reader);
-        skip_token(&reader);
-        gbinder_reader_read_int32(&reader, &n);
-        logmsg("sv status: %d satellites", n);
+        gsize sz = 0;
+        const unsigned char* d = gbinder_reader_get_data(&reader, &sz);
+        GnssSvInfo parsed[MAX_SV];
+        size_t nparsed = 0;
+        int prc = gnss_sv_parse_payload(d, (size_t)sz, parsed, MAX_SV, &nparsed);
+        if (prc != GNSS_SV_OK) {
+            static double last_err_log = 0.0;
+            double now = monotonic_s();
+            if (last_err_log == 0.0 || now - last_err_log >= 60.0) {
+                last_err_log = now;
+                logmsg("sv status parse rejected (err=%d, bytes=%zu)",
+                    prc, (size_t)sz);
+            }
+            break;
+        }
+
+        memcpy(g_svs, parsed, nparsed * sizeof(parsed[0]));
+        g_sv_count = nparsed;
+        g_sv_total = (int)nparsed;
+        size_t used_n = gnss_sv_count_used(g_svs, g_sv_count);
+        g_used_sats_count = (int)used_n;
+
+        double now = monotonic_s();
+        if (g_hal_last_gsv_t == 0.0 || now - g_hal_last_gsv_t >= SV_NMEA_SUPPRESS_S)
+            gnss_nmea_emit_gsv(g_svs, g_sv_count, emit_sv_nmea, NULL);
+        if (g_hal_last_gsa_t == 0.0 || now - g_hal_last_gsa_t >= SV_NMEA_SUPPRESS_S)
+            gnss_nmea_emit_gsa(g_svs, g_sv_count, emit_sv_nmea, NULL);
+
+        static double last_sv_log = 0.0;
+        if (last_sv_log == 0.0 || now - last_sv_log >= SV_LOG_INTERVAL_S) {
+            last_sv_log = now;
+            logmsg("sv status: %d satellites (%d used)", g_sv_total, g_used_sats_count);
+        }
         break;
     }
     case CB_setCapabilities:
@@ -294,8 +362,15 @@ static GBinderLocalReply* gnss_cb_handler(
     case CB_setSystemInfo:
         logmsg("system info callback");
         break;
-    default:
+    default: {
+        static double last_cb_log = 0.0;
+        double now = monotonic_s();
+        if (last_cb_log == 0.0 || now - last_cb_log >= 60.0) {
+            last_cb_log = now;
+            logmsg("unhandled cb code=%u flags=%x (max 1/min)", code, flags);
+        }
         break;
+    }
     }
 
     if (flags & GBINDER_TX_FLAG_ONEWAY)

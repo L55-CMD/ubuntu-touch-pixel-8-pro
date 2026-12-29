@@ -45,7 +45,7 @@ Verified on the current release (v1.0, kernel r8 baseline `known-good-r8-2026112
 | Mobile data, SMS, MMS, calls with **bidirectional audio** | ✅ Working |
 | Bluetooth (A2DP, auto-reconnect) | ✅ Working |
 | Camera (photo/video, front/back, flash, torch) | ✅ Working |
-| GPS / location (pipeline complete) | ✅ Working |
+| GPS / location | ⚠️ Window 3D fix verified on RAM test bridge (see Known issues); release image not yet flashed |
 | NFC (tag detect/classify) | ✅ Working |
 | Haptics / vibration | ✅ Working |
 | Auto-brightness (TMD3719 ALS → sensorfwd → repowerd) | ✅ Working |
@@ -70,6 +70,11 @@ Verified on the current release (v1.0, kernel r8 baseline `known-good-r8-2026112
 - **v1.0 normal-image limitations:** the pinned v1.0 normal build lacks the
   urfkill wait drop-in and the Wi-Fi/BT `systemd-sleep` quiesce hooks (they were
   debug-overlay-only) and predates post-v1.0 fixes #20 and #22.
+- **GPS pipeline vs outdoor fix:** Set B bridge fixes a `CB_location`
+  request-reader double-skip crash (which also affects stock bridge under
+  heavy loads) and parses non-empty `CB_svStatus` (15–18 satellites); a window
+  test achieved a 3D fix (`uSat=9`) on the RAM test bridge build. A-GPS/SUPL
+  is not configured; flashed release validation is pending this CI image.
 - Occasional spontaneous reboots under investigation (defect #8 — no
   reproduction in recent testing).
 - Wi-Fi resume after suspend relies on a quiesce/auto-heal workaround
