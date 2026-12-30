@@ -1,0 +1,16 @@
+[Unit]
+Description=Husky USB b_sess watchdog (defect #19 runtime mitigation)
+# Polls sysfs only; does not depend on usb-moded or the Android USB gadget HAL
+# (the gadget HAL is disabled on Halium and #19 is a DWC3/TCPM role drop).
+After=sysinit.target
+ConditionPathExists=/sys/devices/platform/11210000.usb/dwc3_exynos_otg_b_sess
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/lxc-android-config/husky-usb-bsess-watchdog
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
