@@ -8,24 +8,38 @@
 #   the P4 wedge fails ioctls with -19), then association. Internet/ping
 #   checks are NOT used for wedge decisions (ISP outage must not cause
 #   restarts); they are SKIP-only diagnostics.
-# - recovery is snapshot-gated (Change 1 pre-hook writes
-#   /run/husky-sleep-pre-state): the global NM off/on fallback runs ONLY if
-#   networking was enabled pre-suspend; state is restored afterwards.
+# - recovery is snapshot-gated (00-husky-wifi-quiesce pre writes a dedicated
+#   per-hook copy /run/husky-sleep-pre-wifi-recover before quiescing): the global
+#   NM off/on fallback runs ONLY if networking was enabled pre-suspend.
 # - exactly ONE recovery attempt per resume; terminal state otherwise;
 #   evidence (dhd dmesg tail + detector results) to the journal. Exit 0.
 # - NEVER rmmod/modprobe bcmdhd4398, never rfkill-cycle.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 TAG="husky-sleep-hook"
-STATE=/run/husky-sleep-pre-state
+# Owned exclusively by this script (written in pre by 00, read+removed only here).
+# Never share/delete 00's /run/husky-sleep-pre-state.
+STATE="${HUSKY_WIFI_SLEEP_STATE_DIR:-/run}/husky-sleep-pre-wifi-recover"
 log() { echo "$TAG[post] $*"; logger -t "$TAG" "post: $*"; }
 [ "$1" = "post" ] || exit 0
 log "start $(date -u +%FT%H:%M:%SZ)"
+
+# Read snapshot into memory BEFORE the 10 s settle sleep and remove our file.
+SNAP_OK=0
+PRE_NET=""
+PRE_CONN=""
+if [ -f "$STATE" ]; then
+    PRE_NET=$(sed -n 's/^networking=//p' "$STATE" | head -1)
+    PRE_CONN=$(grep ':wifi:connected' "$STATE" | cut -d: -f1)
+    SNAP_OK=1
+    rm -f "$STATE"
+fi
+
 sleep 10   # resume settle
 
-# wifi devices that were connected pre-suspend (from the Change 1 snapshot)
-PRE_CONN=""
-[ -f "$STATE" ] && PRE_CONN=$(grep ':wifi:connected' "$STATE" | cut -d: -f1)
-[ -z "$PRE_CONN" ] && PRE_CONN=$(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: '$2=="wifi" && $3=="connected"{print $1}')
+# wifi devices connected pre-suspend (snapshot; live nmcli fallback only if no snapshot)
+if [ "$SNAP_OK" != "1" ]; then
+    PRE_CONN=$(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: '$2=="wifi" && $3=="connected"{print $1}')
+fi
 if [ -z "$PRE_CONN" ]; then
     log "no pre-suspend connected wifi; nothing to verify"
     exit 0
@@ -55,8 +69,8 @@ while [ $i -lt 15 ]; do
 done
 log "WEDGE suspected after 30 s grace: $RESULT"
 
-# recovery (snapshot-gated)
-if [ -f "$STATE" ] && ! grep -q '^networking=enabled' "$STATE"; then
+# recovery (snapshot-gated from in-memory PRE_NET read above)
+if [ "$SNAP_OK" = "1" ] && [ "$PRE_NET" != "enabled" ]; then
     log "recovery SKIPPED: snapshot shows networking was NOT enabled pre-suspend (user had it off); leaving state untouched"
     log "evidence dmesg tail: $(dmesg | grep -iE 'dhd|Dongle|host_wake' | tail -3 | tr '\n' '|')"
     exit 0
