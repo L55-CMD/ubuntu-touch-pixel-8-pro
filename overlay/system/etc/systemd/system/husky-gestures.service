@@ -1,9 +1,10 @@
 [Unit]
-# Screen-off letter gestures -> app launcher. Needs the ftm5 GESTURE_MODE
-# kernel patch + husky-dt2w.service (gesture mask enable). Idles harmlessly
-# (re-probing every 5 s) on kernels without the patch.
-Description=Husky screen-off gesture app launcher
-After=husky-dt2w.service
+# Screen-off letter gestures -> app launcher (DISABLED by default, 2026-12-30).
+# Legacy ftm5 GESTURE_MODE arming caused an unconsumed level-triggered IRQ storm
+# on gpn0 (IRQ 517 ~13k/s, GTI PM_SUSPEND + tbn_enabled skip) and gpn0 cannot wake
+# AP from deep sleep anyway. Not enabled at boot; unit kept only for manual
+# re-testing after any future touch_offload-based rework.
+Description=Husky screen-off gesture app launcher (disabled)
 
 [Service]
 ExecStart=/usr/libexec/lxc-android-config/husky-gesture-daemon

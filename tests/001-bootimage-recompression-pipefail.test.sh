@@ -9,7 +9,7 @@
 # Fetches the pinned build-tools revision (dependencies.lock), applies
 # build-patches (incl. 0003 pipefail), and runs the real script against a
 # port-tree fixture with a corrupt gzip ramdisk. Skips (77) when the
-# build-tools source cannot be fetched.
+# build-tools source cannot be fetched (bounded timeout / rate-limit safe).
 set -euo pipefail
 
 repo_root="$(realpath "$(dirname "$0")/..")"
@@ -23,7 +23,9 @@ work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
 fetch() {
-    curl -fsSL --retry 2 --connect-timeout 15 \
+    # No --retry: curl honors GitLab's Retry-After sleep outside --max-time.
+    # A 429/offline failure immediately falls through to SKIP (77) below.
+    curl -fsSL --retry 0 --connect-timeout 10 --max-time 30 \
         "${BUILD_TOOLS_REPO%.git}/-/archive/${BUILD_TOOLS_REVISION}/halium-generic-adaptation-build-tools-${BUILD_TOOLS_REVISION}.tar.gz" \
         -o "${work}/upstream.tar.gz"
 }

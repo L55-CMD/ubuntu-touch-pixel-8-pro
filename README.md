@@ -45,7 +45,7 @@ Verified on the current release (v1.0, kernel r8 baseline `known-good-r8-2026112
 | Mobile data, SMS, MMS, calls with **bidirectional audio** | ✅ Working |
 | Bluetooth (A2DP, auto-reconnect) | ✅ Working |
 | Camera (photo/video, front/back, flash, torch) | ✅ Working |
-| GPS / location (pipeline complete) | ✅ Working |
+| GPS / location | ⚠️ Window 3D fix verified with Set B bridge; RF/sky view can still limit fixes (see Known issues) |
 | NFC (tag detect/classify) | ✅ Working |
 | Haptics / vibration | ✅ Working |
 | Auto-brightness (TMD3719 ALS → sensorfwd → repowerd) | ✅ Working |
@@ -61,14 +61,49 @@ Verified on the current release (v1.0, kernel r8 baseline `known-good-r8-2026112
 
 ## Known issues
 
-- **First boot after flashing can rarely show a black screen** (defect #17):
-  the system is up behind it — force a restart (`Power + Volume Up`, or
-  `adb reboot` from recovery-adjacent states) and it boots normally from
-  then on.
+The pinned **v1.0** release predates the post-v1.0 fixes described below. Rolling
+`main` builds include these changes once merged and built by CI.
+
+- **Black screen on some boots or after suspend/resume cycles** (defect #17):
+  - *Boot-time mitigation landed:* the `device-hacks` `hwservicemanager` restart
+    was removed and a pre-init VINTF `android.hidl.manager` fragment plus
+    `surfaceflinger` init hygiene are in common `overlay/` (also in `normal`
+    images). Repeated clean warm boots on this branch came up lit with HSM
+    starting before Lomiri and zero `surfaceflinger` exit-127 churn.
+  - *Still open:* black screen after s2idle suspend/resume cycles has not been
+    exonerated under sustained sleep (suspend-entry aborts and `ttyBCM` IRQ 421
+    instant-wakes prevented sustained sleep in recent tests). `lightdm` restart
+    recovers the display without a device reboot.
+- **Double-tap-to-wake and letter gestures disabled:** legacy `fts`
+  `GESTURE_MODE` arming triggered an unconsumed level-triggered touch IRQ
+  storm (~12–13k IRQ/s on IRQ 517, wiping the kernel ring buffer and costing
+  ~34% of one core). The `husky-dt2w` boot service/enable script and gesture
+  autostart are disabled/removed in `overlay/`; normal touch and Lomiri edge
+  gestures are unaffected. DT2W would need rework on the stock `touch_offload`
+  path.
+- **USB RNDIS drops mitigated, not root-caused (defect #19 / #16):** a narrow
+  `b_sess=1` watchdog in common `overlay/` auto-recovers the observed
+  `role=none, b_sess=0` session drop (~2.3 s to full RNDIS re-enumeration; live
+  soak verified one real recovery and zero false writes). A separate,
+  intermittent post-suspend failure (`UDC state=not attached` while role/b_sess
+  still read `device`/`1`) and the underlying Type-C/TCPM drops remain open;
+  a physical cable replug may still be needed in some cases.
+- **Wi-Fi resume after suspend (defect #12):** uses quiesce/auto-heal hooks,
+  now also present in `normal` images along with the urfkill wait drop-in.
+  Two hook bugs (shared-snapshot deletion between concurrent post hooks and
+  checking association before logind wakes NetworkManager) are fixed and
+  live-verified. Underlying driver/firmware suspend-entry aborts and instant
+  wakes are not root-caused, so Wi-Fi reconnect timing after resume can vary.
+- **GPS sky acquisition vs bridge code:** the Set B bridge (in this branch)
+  fixes a `CB_location` request-reader double-skip crash and forwards
+  `CB_svStatus` GSV/GSA. Non-empty `CB_svStatus` parsing and HAL GSV/GSA
+  forwarding were verified on the flashed image with zero parse rejects.
+  That exact binary achieved a window 3D fix (`TPV mode=3`, `uSat=9`) in a
+  Dec 29 soak, but 3D fix on a fresh flashed boot is still limited by RF/sky
+  conditions (vendor engine reported only 1 tracked satellite, 0 used).
+  A-GPS/SUPL is not configured.
 - Occasional spontaneous reboots under investigation (defect #8 — no
   reproduction in recent testing).
-- Wi-Fi resume after suspend relies on a quiesce/auto-heal workaround
-  (defect #12 — the underlying firmware issue is not root-caused).
 
 Report bugs in [Issues](../../issues) and include the release tag
 (`MANIFEST.txt` in the download records the exact revisions).

@@ -49,3 +49,49 @@ require_files() {
         return 1
     fi
 }
+
+# stage_variant_overlays <repo_root> <port_tree> <variant>
+#
+# Apply variant-specific overlay staging into an already-extracted
+# port_tree (common overlay + ramdisk-overlay from repo_root):
+#   normal - common overlay only; no initrd debug marker.
+#   debug  - merge overlay-debug/ on top; add /husky-debug-initrd marker
+#            into ramdisk-overlay so initrd forensics/panic stay debug-only.
+# Always re-assert executable bits on systemd-sleep hooks and the ramdisk
+# init script AFTER any debug merge: Windows git checkouts (core.fileMode=false)
+# can lose +x in staged files, and systemd-sleep skips non-executable hooks.
+stage_variant_overlays() {
+    local repo_root="$1"
+    local port_tree="$2"
+    local variant="$3"
+
+    case "${variant}" in
+        normal)
+            rm -f "${port_tree}/ramdisk-overlay/husky-debug-initrd"
+            ;;
+        debug)
+            if [ -d "${repo_root}/overlay-debug" ]; then
+                mkdir -p "${port_tree}/overlay"
+                cp -a "${repo_root}/overlay-debug/." "${port_tree}/overlay/"
+            fi
+            mkdir -p "${port_tree}/ramdisk-overlay"
+            : > "${port_tree}/ramdisk-overlay/husky-debug-initrd"
+            ;;
+        *)
+            echo "Unknown HUSKY_BUILD_VARIANT '${variant}'" >&2
+            return 64
+            ;;
+    esac
+
+    local hook
+    if [ -d "${port_tree}/overlay/system/lib/systemd/system-sleep" ]; then
+        for hook in "${port_tree}/overlay/system/lib/systemd/system-sleep/"*; do
+            if [ -f "${hook}" ]; then
+                chmod 0755 "${hook}"
+            fi
+        done
+    fi
+    if [ -f "${port_tree}/ramdisk-overlay/scripts/halium" ]; then
+        chmod 0755 "${port_tree}/ramdisk-overlay/scripts/halium"
+    fi
+}

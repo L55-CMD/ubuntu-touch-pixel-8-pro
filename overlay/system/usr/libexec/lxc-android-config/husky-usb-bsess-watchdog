@@ -1,0 +1,79 @@
+#!/bin/sh
+# husky-usb-bsess-watchdog — runtime mitigation for USB defect #19.
+#
+# #19 failure signature (observed on Set A/B): TCPM turns off the USB gadget
+# (~10 min cycle), DWC3 gets stuck at new_data_role=none and
+# dwc3_exynos_otg_b_sess=0 with UDC not attached, while Type-C port0 still
+# reports attached [device] and VBUS stays online (battery keeps charging).
+# A single write of `1` to dwc3_exynos_otg_b_sess recovers none->device in <0.5s
+# (verified 2026-12-30) and held >25 min on the earlier Set A soak.
+#
+# Deliberate narrow scope:
+#   - writes ONLY dwc3_exynos_otg_b_sess (never 0; never new_data_role)
+#   - NEVER touches configfs/UDC, usb-moded, or usb_data_enabled (those trigger
+#     defect #16 gadget teardown / do not recover role)
+#   - writes ONLY on exact stuck signature while Type-C still attached in
+#     device mode, VBUS present, and usb_data_enabled not explicitly disabled.
+
+USB_DEV="${HUSKY_USB_WATCHDOG_ROOT:-}/sys/devices/platform/11210000.usb"
+USB_PSU="${HUSKY_USB_WATCHDOG_ROOT:-}/sys/class/power_supply/usb"
+TYPEC_PORT="${HUSKY_USB_WATCHDOG_ROOT:-}/sys/class/typec/port0"
+
+INTERVAL="${HUSKY_USB_WATCHDOG_INTERVAL:-5}"
+SETTLE="${HUSKY_USB_WATCHDOG_SETTLE:-20}"
+
+read_trim() {
+    if [ -r "$1" ]; then
+        tr -d ' \t\r\n' < "$1" 2>/dev/null || true
+    fi
+}
+
+# Returns 0 if a recovery write was attempted, 1 otherwise.
+check_once() {
+    role="$(read_trim "${USB_DEV}/new_data_role")"
+    bsess="$(read_trim "${USB_DEV}/dwc3_exynos_otg_b_sess")"
+
+    # Healthy or not the known stuck signature: never write (extra writes
+    # bounce UDC/RNDIS and drop the host session).
+    [ "$role" = "none" ] || return 1
+    [ "$bsess" = "0" ] || return 1
+
+    # Only recover when VBUS is present and Type-C still attached in device
+    # mode (avoid forcing session on physical unplug or USB host mode).
+    online="$(read_trim "${USB_PSU}/online")"
+    [ "$online" = "1" ] || return 1
+    trole="$(read_trim "${TYPEC_PORT}/data_role")"
+    case "$trole" in
+        *\[device\]*) ;;
+        *) return 1 ;;
+    esac
+
+    # Respect an explicit USB data disable (usb_data_enabled store is boolean
+    # 0/1; read side reports enabled/disabled or 1/0 depending on kernel).
+    data_en="$(read_trim "${USB_DEV}/usb_data_enabled")"
+    case "$data_en" in
+        0|disabled|false) return 1 ;;
+    esac
+
+    if printf '1\n' > "${USB_DEV}/dwc3_exynos_otg_b_sess" 2>/dev/null; then
+        echo "husky-usb-bsess-watchdog: wrote b_sess=1 to recover stuck USB role (role=none -> device)"
+    else
+        echo "husky-usb-bsess-watchdog: WARN failed to write b_sess=1"
+    fi
+    return 0
+}
+
+while :; do
+    wrote=1
+    if check_once; then
+        wrote=0
+    fi
+    if [ "${HUSKY_USB_WATCHDOG_ONCE:-0}" = "1" ]; then
+        exit 0
+    fi
+    if [ "$wrote" = "0" ]; then
+        sleep "$SETTLE"
+    else
+        sleep "$INTERVAL"
+    fi
+done

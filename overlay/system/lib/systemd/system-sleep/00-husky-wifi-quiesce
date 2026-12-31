@@ -9,18 +9,27 @@
 # never force-enable what the user disabled, bounded, exit 0 always.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 TAG="husky-sleep-hook"
-STATE=/run/husky-sleep-pre-state
+STATE_DIR="${HUSKY_WIFI_SLEEP_STATE_DIR:-/run}"
+STATE="${STATE_DIR}/husky-sleep-pre-state"
+# Dedicated snapshot copy owned solely by 90-husky-wifi-recover (systemd-sleep
+# runs hooks concurrently, so post hooks must never share/delete one file).
+RECOVER_STATE="${STATE_DIR}/husky-sleep-pre-wifi-recover"
 log() { echo "$TAG[$1] $2"; logger -t "$TAG" "$1: $2"; }
 
 case "$1" in
 pre)
     log pre "start $(date -u +%FT%H:%M:%SZ)"
     # --- snapshot state for post-restore ---
-    mkdir -p /run
+    mkdir -p "${STATE_DIR}"
+    # Capture ONCE before nmcli networking off, then publish atomically to each
+    # consumer's own file. 90 reads RECOVER_STATE, 00 reads STATE.
     {   echo "networking=$(nmcli networking 2>/dev/null)"
         nmcli -t -f DEVICE,TYPE,STATE device | grep -E ':wifi' || true
-    } > "$STATE" 2>/dev/null
-    log pre "snapshot: $(tr '\n' ' ' < $STATE)"
+    } > "${STATE}.tmp.$$" 2>/dev/null
+    mv -f "${STATE}.tmp.$$" "${STATE}"
+    cp "${STATE}" "${RECOVER_STATE}.tmp.$$" 2>/dev/null
+    mv -f "${RECOVER_STATE}.tmp.$$" "${RECOVER_STATE}"
+    log pre "snapshot: $(tr '\n' ' ' < "$STATE")"
 
     # Only quiesce if a managed wifi device is connected.
     if ! nmcli -t -f TYPE,STATE device | grep -q "^wifi:connected"; then

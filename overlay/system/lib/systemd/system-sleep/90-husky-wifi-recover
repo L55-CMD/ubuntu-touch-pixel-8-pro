@@ -1,0 +1,131 @@
+#!/bin/bash
+# 90-husky-wifi-recover — systemd sleep hook (post) [Change 2]
+# Post-resume wedge detector + sanctioned recovery for defect #12.
+# Design (spec husky-verify/repowerd-suspend-hooks-spec.md, Agent 2 review):
+# - grace window: poll local health every 2 s up to 30 s before any WEDGE
+#   declaration (a healthy slow reconnect must NOT trigger a driver reset)
+# - detector ladder is LOCAL-first: driver/ioctl health (iw runs at all —
+#   the P4 wedge fails ioctls with -19), then association. Internet/ping
+#   checks are NOT used for wedge decisions (ISP outage must not cause
+#   restarts); they are SKIP-only diagnostics.
+# - recovery is snapshot-gated (00-husky-wifi-quiesce pre writes a dedicated
+#   per-hook copy /run/husky-sleep-pre-wifi-recover before quiescing): the global
+#   NM off/on fallback runs ONLY if networking was enabled pre-suspend.
+# - timing: `post` runs INSIDE systemd-suspend while logind still holds NM asleep
+#   (wlan0 stays `unmanaged` until `systemd-suspend` finishes). So `post` ONLY
+#   spawns a deferred `systemd-run --no-block` helper and exits 0 immediately.
+#   The helper waits for `systemd-suspend.service` to finish (logind wake then
+#   reaches NM within milliseconds) before its settle + grace window.
+# - exactly ONE recovery attempt per resume; terminal state otherwise;
+#   evidence (dhd dmesg tail + detector results) to the journal. Exit 0.
+# - NEVER rmmod/modprobe bcmdhd4398, never rfkill-cycle.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+TAG="husky-sleep-hook"
+# Owned exclusively by this script/helper (written in pre by 00, read+removed only here).
+# Never share/delete 00's /run/husky-sleep-pre-state.
+STATE="${HUSKY_WIFI_SLEEP_STATE_DIR:-/run}/husky-sleep-pre-wifi-recover"
+log() { echo "$TAG[post] $*"; logger -t "$TAG" "post: $*"; }
+
+case "${1:-}" in
+post)
+    log "start $(date -u +%FT%H:%M:%SZ)"
+    # Do NOT run nmcli/iw health checks synchronously here: NM is still asleep.
+    if systemd-run --no-block --unit="husky-wifi-recover-post-$$" \
+        --description="Husky Wi-Fi post-resume check (deferred past logind wake)" \
+        /bin/bash "$0" helper >/dev/null 2>&1; then
+        log "scheduled deferred Wi-Fi post-resume check (husky-wifi-recover-post-$$)"
+    else
+        log "WARN failed to schedule deferred Wi-Fi check; skipping this resume"
+    fi
+    exit 0
+    ;;
+helper)
+    log "helper start $(date -u +%FT%H:%M:%SZ)"
+
+    # Read snapshot into memory and remove our own file (00 never touches it).
+    SNAP_OK=0
+    PRE_NET=""
+    PRE_CONN=""
+    if [ -f "$STATE" ]; then
+        PRE_NET=$(sed -n 's/^networking=//p' "$STATE" | head -1)
+        PRE_CONN=$(grep ':wifi:connected' "$STATE" | cut -d: -f1)
+        SNAP_OK=1
+        rm -f "$STATE"
+    fi
+
+    # Wait (bounded, 60 s) until systemd-suspend.service has finished all hooks.
+    # Once it finishes, logind delivers 'sleep: wake requested' to NM within ms.
+    w=0
+    st=""
+    while [ $w -lt 60 ]; do
+        st=$(systemctl is-active systemd-suspend.service 2>/dev/null || true)
+        case "$st" in
+            active|activating) ;;
+            *) break ;;
+        esac
+        sleep 1
+        w=$((w+1))
+    done
+    log "systemd-suspend is-active='${st:-unknown}' after wait ${w}s; settling before Wi-Fi check"
+
+    sleep 10   # post-wake settle
+
+    # wifi devices connected pre-suspend (snapshot; live nmcli fallback only if no snapshot)
+    if [ "$SNAP_OK" != "1" ]; then
+        PRE_CONN=$(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: '$2=="wifi" && $3=="connected"{print $1}')
+    fi
+    if [ -z "$PRE_CONN" ]; then
+        log "no pre-suspend connected wifi; nothing to verify"
+        exit 0
+    fi
+
+    health_check() { # returns 0 if ALL pre-connected devices are locally healthy
+        local dev
+        for dev in $PRE_CONN; do
+            # driver/ioctl level: the P4 wedge fails ioctls with -19
+            if ! iw dev "$dev" link >/dev/null 2>&1; then
+                echo "DRIVER:$dev"
+                return 1
+            fi
+            if ! iw dev "$dev" link 2>/dev/null | grep -q "Connected"; then
+                echo "ASSOC:$dev"
+                return 1
+            fi
+        done
+        return 0
+    }
+
+    # grace window: poll up to 30 s (every 2 s)
+    i=0
+    while [ $i -lt 15 ]; do
+        RESULT=$(health_check) && { log "healthy after resume (grace ${i}x2s)"; exit 0; }
+        sleep 2; i=$((i+1))
+    done
+    log "WEDGE suspected after 30 s grace: $RESULT"
+
+    # recovery (snapshot-gated from in-memory PRE_NET read above)
+    if [ "$SNAP_OK" = "1" ] && [ "$PRE_NET" != "enabled" ]; then
+        log "recovery SKIPPED: snapshot shows networking was NOT enabled pre-suspend (user had it off); leaving state untouched"
+        log "evidence dmesg tail: $(dmesg | grep -iE 'dhd|Dongle|host_wake' | tail -3 | tr '\n' '|')"
+        exit 0
+    fi
+
+    log "running sanctioned recovery: nmcli networking off/on (driver stop/start reset)"
+    nmcli networking off
+    sleep 5
+    nmcli networking on
+
+    # verify recovery (bounded, 40 s)
+    r=0
+    while [ $r -lt 20 ]; do
+        RESULT=$(health_check) && { log "recovery OK after $((r*2))s"; exit 0; }
+        sleep 2; r=$((r+1))
+    done
+    log "recovery INCOMPLETE: still '$RESULT' after 40 s; terminal for this resume"
+    log "evidence dmesg tail: $(dmesg | grep -iE 'dhd|Dongle|host_wake|error -19' | tail -5 | tr '\n' '|')"
+    exit 0
+    ;;
+*)
+    exit 0
+    ;;
+esac
