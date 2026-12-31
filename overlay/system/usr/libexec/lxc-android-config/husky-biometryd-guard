@@ -1,0 +1,24 @@
+#!/bin/sh
+# husky-biometryd-guard — clean unsupported-backend exit for biometryd on husky.
+#
+# On husky Android's Goodix fingerprint HAL is AIDL V3 and the legacy HIDL shim
+# /usr/lib/aarch64-linux-gnu/libbiometry_fp_api.so is absent. Stock biometryd logs
+# `library "libbiometry_fp_api.so" not found` and then calls a NULL function-table
+# slot -> SIGSEGV on every boot, failing the unit after 5 restarts.
+#
+# biometryd.service already defines exit 78 as clean/non-restarting:
+#   SuccessExitStatus=78 / RestartPreventExitStatus=78
+# When the legacy backend library is absent, exit 78 before executing biometryd
+# so the unit ends inactive with Result=success and NRestarts=0. If a compatible
+# backend library IS installed later, exec the real biometryd unchanged.
+# Does NOT provide fingerprint unlock or emulate a D-Bus service.
+
+FP_LIB="${HUSKY_BIOMETRYD_FP_LIB:-/usr/lib/aarch64-linux-gnu/libbiometry_fp_api.so}"
+BIO="${HUSKY_BIOMETRYD_BIN:-/usr/bin/biometryd}"
+
+if [ ! -r "${FP_LIB}" ]; then
+    echo "husky-biometryd-guard: ${FP_LIB} not present; exiting 78 (unsupported fingerprint backend)" >&2
+    exit 78
+fi
+
+exec "${BIO}" "$@"
