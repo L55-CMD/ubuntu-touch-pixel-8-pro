@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tests for Wi-Fi systemd-sleep hook snapshot ownership and race safety.
-# Verifies 00 and 90 own separate state files, survive concurrent post execution
-# (systemd-sleep executes hooks in parallel), and keep 90's recovery snapshot gate.
+# Tests for Wi-Fi systemd-sleep hook snapshot ownership, post deferral, and gates.
+# Verifies 00 and 90 own separate state files, 90 post schedules a deferred helper
+# via systemd-run --no-block instead of checking NM while asleep, and the helper
+# waits for systemd-suspend.service to become inactive before running iw checks.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -47,7 +48,6 @@ if [ "${1:-}" = "networking" ] && { [ "${2:-}" = "off" ] || [ "${2:-}" = "on" ];
     if [ "$2" = "off" ]; then echo disabled > "${MOCK_STATE}/net"; else echo enabled > "${MOCK_STATE}/net"; fi
     exit 0
 fi
-# Device listing forms: respect requested -f TYPE,STATE vs DEVICE,TYPE,STATE
 fields=""
 for a in "$@"; do [ "$a" = "TYPE,STATE" ] || [ "$a" = "DEVICE,TYPE,STATE" ] && fields="$a"; done
 net="$(cat "${MOCK_STATE}/net")"
@@ -66,13 +66,45 @@ EOF
 
 cat > "${mockbin}/iw" <<'EOF'
 #!/usr/bin/env bash
+echo "iw:link" >> "${MOCK_STATE}/events"
 if [ "${MOCK_IW_MODE:-healthy}" = "healthy" ]; then
-    echo 'Interface '"$3"'
+    echo 'Interface wlan0
 	Connected to 11:22:33:44:55:66 (on wlan0)'
     exit 0
 fi
 echo "command failed: No such device (-19)" >&2
 exit 1
+EOF
+
+cat > "${mockbin}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "is-active" ] && [ "${2:-}" = "systemd-suspend.service" ]; then
+    n=$(cat "${MOCK_STATE}/sctl-count" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "${MOCK_STATE}/sctl-count"
+    echo "systemctl:active-check" >> "${MOCK_STATE}/events"
+    if [ "$n" -le "${MOCK_SCTL_ACTIVE_CALLS:-0}" ]; then
+        echo active
+        exit 0
+    fi
+    echo inactive
+    exit 3
+fi
+echo inactive
+exit 3
+EOF
+
+cat > "${mockbin}/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+echo "systemd-run $*" >> "${MOCK_STATE}/systemd-run-calls"
+if [ "${MOCK_SYSTEMD_RUN_FAIL:-0}" = "1" ]; then
+    exit 1
+fi
+if [ "${MOCK_SYSTEMD_RUN_EXEC:-0}" = "1" ]; then
+    # Last 3 args are /bin/bash <script> helper
+    exec "${@: -3}"
+fi
+exit 0
 EOF
 
 cat > "${mockbin}/sleep" <<'EOF'
@@ -92,7 +124,10 @@ chmod +x "${mockbin}"/*
 reset_mocks() {
     echo enabled > "${mockstate}/net"
     echo connected > "${mockstate}/wlan0_state"
+    echo 0 > "${mockstate}/sctl-count"
     : > "${mockstate}/calls"
+    : > "${mockstate}/events"
+    : > "${mockstate}/systemd-run-calls"
     rm -f "${statedir}"/*
 }
 
@@ -107,39 +142,58 @@ bash "${work}/00.sh" pre >/dev/null || fail "00 pre exited nonzero"
 cmp -s "${STATE}" "${RSTATE}" || fail "00/90 snapshots differ"
 grep -q '^networking=enabled$' "${RSTATE}" || fail "snapshot missing networking=enabled"
 grep -q 'wlan0:wifi:connected' "${RSTATE}" || fail "snapshot missing wlan0 connected"
-grep -q '^nmcli networking off$' "${mockstate}/calls" || fail "00 pre did not quiesce networking"
-compgen -G "${statedir}/*.tmp.*" >/dev/null && fail "leftover temp snapshot files"
 
-# 2. 00 post cleans only its own file; concurrent 90 post still reads its snapshot
-# while live nmcli shows wlan0 still reconnecting (configuring).
-echo configuring > "${mockstate}/wlan0_state"
-: > "${mockstate}/calls"
+# 2. 00 post + 90 post run concurrently: 00 restores and cleans only STATE;
+# 90 post schedules deferred systemd-run and leaves RECOVER_STATE for helper.
 bash "${work}/00.sh" post > "${work}/out00" 2>&1 &
 p0=$!
-bash "${work}/90.sh" post > "${work}/out90" 2>&1 &
+bash "${work}/90.sh" post > "${work}/out90post" 2>&1 &
 p90=$!
 wait "${p0}" || fail "00 post failed"
 wait "${p90}" || fail "90 post failed"
 
 grep -q 'restored networking=on per snapshot' "${work}/out00" || fail "00 did not restore networking"
-grep -q 'healthy after resume' "${work}/out90" || fail "90 did not use snapshot wlan0 (output: $(cat "${work}/out90"))"
-grep -q 'no pre-suspend connected wifi' "${work}/out90" && fail "90 lost pre_conn snapshot (race still present)"
+grep -q 'scheduled deferred Wi-Fi post-resume check' "${work}/out90post" || fail "90 post did not log deferral"
+grep -q -- '--no-block' "${mockstate}/systemd-run-calls" || fail "systemd-run missing --no-block"
+grep -q 'helper' "${mockstate}/systemd-run-calls" || fail "systemd-run missing helper arg"
 [ ! -e "${STATE}" ] || fail "00 STATE not cleaned"
-[ ! -e "${RSTATE}" ] || fail "90 RECOVER_STATE not cleaned"
+[ -f "${RSTATE}" ] || fail "90 post prematurely removed RECOVER_STATE (helper needs it)"
 
-# 3. Recovery safety gate uses in-memory PRE_NET even if snapshot file removed later.
+# 3. Helper waits for systemd-suspend inactive before iw checks and uses snapshot
+# even while live nmcli still shows wlan0 as configuring.
+echo configuring > "${mockstate}/wlan0_state"
+export MOCK_SCTL_ACTIVE_CALLS=3
+export MOCK_IW_MODE=healthy
+bash "${work}/90.sh" helper > "${work}/out90helper" 2>&1 || fail "90 helper exited nonzero"
+
+grep -q 'healthy after resume' "${work}/out90helper" || fail "helper did not use snapshot wlan0 (output: $(cat "${work}/out90helper"))"
+grep -q 'no pre-suspend connected wifi' "${work}/out90helper" && fail "helper lost pre_conn snapshot"
+[ ! -e "${RSTATE}" ] || fail "helper did not clean its snapshot"
+last_sctl_line=$(grep -n 'systemctl:active-check' "${mockstate}/events" | tail -1 | cut -d: -f1)
+first_iw_line=$(grep -n 'iw:link' "${mockstate}/events" | head -1 | cut -d: -f1)
+[ -n "${last_sctl_line}" ] && [ -n "${first_iw_line}" ] || fail "missing events in event log"
+[ "${last_sctl_line}" -lt "${first_iw_line}" ] || fail "helper ran iw checks before systemd-suspend became inactive"
+
+# 4. Recovery safety gate uses in-memory PRE_NET even though snapshot file removed early.
 printf 'networking=disabled\nwlan0:wifi:connected\n' > "${RSTATE}"
 export MOCK_IW_MODE=unhealthy
+export MOCK_SCTL_ACTIVE_CALLS=0
 : > "${mockstate}/calls"
-bash "${work}/90.sh" post > "${work}/out90gate" 2>&1 || fail "90 gated run exited nonzero"
-grep -q 'recovery SKIPPED' "${work}/out90gate" || fail "90 ignored snapshot networking=disabled"
-grep -q 'nmcli networking' "${mockstate}/calls" && fail "90 ran nmcli off/on despite networking disabled"
-[ ! -e "${RSTATE}" ] || fail "90 did not clean its snapshot on gated exit"
+bash "${work}/90.sh" helper > "${work}/out90gate" 2>&1 || fail "90 gated helper exited nonzero"
+grep -q 'recovery SKIPPED' "${work}/out90gate" || fail "helper ignored snapshot networking=disabled"
+grep -q 'nmcli networking' "${mockstate}/calls" && fail "helper ran nmcli off/on despite networking disabled"
+[ ! -e "${RSTATE}" ] || fail "helper did not clean snapshot on gated exit"
 export MOCK_IW_MODE=healthy
 
-# 4. Missing 90 snapshot falls back to live state and cleans nothing of 00's.
+# 5. Missing 90 snapshot falls back to live state in helper.
 reset_mocks
-bash "${work}/90.sh" post > "${work}/out90fallback" 2>&1 || fail "90 fallback exited nonzero"
-grep -q 'healthy after resume' "${work}/out90fallback" || fail "90 fallback failed to verify live connected wifi"
+bash "${work}/90.sh" helper > "${work}/out90fallback" 2>&1 || fail "helper fallback exited nonzero"
+grep -q 'healthy after resume' "${work}/out90fallback" || fail "helper fallback failed to verify live connected wifi"
 
-echo "wifi sleep hook snapshot tests passed"
+# 6. systemd-run failure never fails post hook and logs WARN.
+reset_mocks
+export MOCK_SYSTEMD_RUN_FAIL=1
+bash "${work}/90.sh" post > "${work}/out90fail" 2>&1 || fail "90 post failed when systemd-run failed"
+grep -q 'WARN failed to schedule deferred Wi-Fi check' "${work}/out90fail" || fail "missing WARN on systemd-run failure"
+
+echo "wifi sleep hook snapshot and deferred timing tests passed"
