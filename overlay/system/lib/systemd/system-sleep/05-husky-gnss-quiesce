@@ -1,0 +1,141 @@
+#!/bin/bash
+# 05-husky-gnss-quiesce — state-preserving GNSS bridge + Android lhd quiesce on suspend.
+#
+# Evidence (2027-01-01, husky on battery, BRINGUP-LOG):
+# - Vendor lhd holds /dev/ttyBCM open for its whole process lifetime; driver
+#   bcm_spi_open() calls enable_irq_wake on IRQ 421 (gps-host-req, gpa5-3), keeping
+#   IRQ 421 wake-enabled regardless of IGnss stop/close or stopSvStatus. With lhd
+#   running, explicit `deep` suspend woke on IRQ 421 in ~0.83 s.
+# - Stopping lhd closes /dev/ttyBCM -> bcm_spi_release() -> disable_irq_wake ->
+#   /sys/kernel/irq/421/wakeup = disabled and IRQ 421 rate = 0/s.
+# - On battery with lhd stopped (no other masks): deep hit intermittent cpif -16
+#   abort then s2idle slept 31.669 s real wall time to RTC alarm, clean screen/Wi-Fi.
+#
+# Design rules (mirrors Wi-Fi/BT hook lessons):
+# - pre snapshots user state ONCE (only touch what was running), stops GNSS bridge
+#   BEFORE lhd (clean IGnss close, no bridge NMEA-watchdog race), bounded waits,
+#   exit 0 always.
+# - post does NOT run slow waits inside systemd-suspend: schedules a deferred
+#   systemd-run --no-block helper (unit waits until systemd-suspend.service is
+#   inactive so logind wakes NM first), then restores lhd (if it was running pre)
+#   and bridge (if it was active pre). Fallback inline restore if systemd-run fails.
+# - NEVER touches modem Online/Powered, rfkill, Wi-Fi, NFC or IRQ sysfs wake files.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+TAG="husky-gnss-quiesce"
+STATE_DIR="${HUSKY_GNSS_QUIESCE_STATE_DIR:-/run}"
+STATE="${STATE_DIR}/husky-gnss-quiesce-pre-state"
+log() { echo "$TAG: $*"; logger -t "$TAG" "$*" 2>/dev/null || true; }
+
+lhd_prop() {
+    lxc-attach -n android -- getprop init.svc.lhd 2>/dev/null | tr -d ' \t\r\n'
+}
+
+do_restore() {
+    local BR_ACTIVE=0 LHD_RUN=0
+    if [ -f "$STATE" ]; then
+        BR_ACTIVE=$(sed -n 's/^bridge_active=//p' "$STATE" | head -1)
+        LHD_RUN=$(sed -n 's/^lhd_running=//p' "$STATE" | head -1)
+        rm -f "$STATE"
+    else
+        log "restore: no snapshot file; leaving all GNSS/lhd state untouched"
+        return 0
+    fi
+
+    if [ "$LHD_RUN" = "1" ]; then
+        if [ "$(lhd_prop)" != "running" ]; then
+            log "restore: starting Android lhd"
+            lxc-attach -n android -- start lhd 2>/dev/null || true
+        fi
+        local w=0
+        while [ $w -lt 15 ]; do
+            [ "$(lhd_prop)" = "running" ] && break
+            sleep 1
+            w=$((w+1))
+        done
+        log "restore: lhd prop=$(lhd_prop) after ${w}s wait"
+    fi
+
+    if [ "$BR_ACTIVE" = "1" ]; then
+        log "restore: restarting husky-gnss-bridge (was active pre-suspend)"
+        timeout 25 systemctl restart husky-gnss-bridge.service 2>/dev/null || true
+        local b=0
+        while [ $b -lt 10 ]; do
+            [ "$(systemctl is-active husky-gnss-bridge.service 2>/dev/null)" = "active" ] && break
+            sleep 1
+            b=$((b+1))
+        done
+        log "restore: bridge is-active=$(systemctl is-active husky-gnss-bridge.service 2>/dev/null) after ${b}s"
+    fi
+    return 0
+}
+
+case "${1:-}" in
+pre)
+    log "pre: start $(date -u +%FT%TZ)"
+    mkdir -p "${STATE_DIR}"
+    BR_ACTIVE=0
+    st=$(systemctl is-active husky-gnss-bridge.service 2>/dev/null || true)
+    case "$st" in active|activating) BR_ACTIVE=1 ;; esac
+    LHD_RUN=0
+    lp=$(lhd_prop)
+    [ "$lp" = "running" ] && LHD_RUN=1
+
+    {
+        echo "bridge_active=$BR_ACTIVE"
+        echo "lhd_running=$LHD_RUN"
+    } > "${STATE}.tmp.$$"
+    mv -f "${STATE}.tmp.$$" "${STATE}"
+    log "pre: snapshot bridge_active=$BR_ACTIVE lhd_running=$LHD_RUN"
+
+    # Stop bridge first (clean IGnss stop/close, no NMEA watchdog firing), then lhd.
+    if [ "$BR_ACTIVE" = "1" ]; then
+        log "pre: stopping GNSS bridge"
+        timeout 25 systemctl stop husky-gnss-bridge.service 2>/dev/null || true
+    fi
+    if [ "$LHD_RUN" = "1" ]; then
+        log "pre: stopping Android lhd"
+        lxc-attach -n android -- stop lhd 2>/dev/null || true
+        w=0
+        while [ $w -lt 8 ]; do
+            [ "$(lhd_prop)" = "stopped" ] && break
+            sleep 1
+            w=$((w+1))
+        done
+        log "pre: lhd after stop prop=$(lhd_prop) irq421_wakeup=$(cat /sys/kernel/irq/421/wakeup 2>/dev/null || echo unknown) waited=${w}s"
+    fi
+    exit 0
+    ;;
+post)
+    log "post: start $(date -u +%FT%TZ)"
+    if systemd-run --no-block --unit="husky-gnss-quiesce-restore-$$" \
+        --setenv=HUSKY_GNSS_QUIESCE_STATE_DIR="$STATE_DIR" \
+        --description="Husky GNSS/lhd post-suspend restore (deferred)" \
+        /bin/bash "$0" helper >/dev/null 2>&1; then
+        log "post: scheduled deferred restore unit"
+    else
+        log "WARN: systemd-run failed; running inline restore fallback"
+        do_restore
+    fi
+    exit 0
+    ;;
+helper)
+    log "helper: start $(date -u +%FT%TZ)"
+    w=0
+    st=""
+    while [ $w -lt 60 ]; do
+        st=$(systemctl is-active systemd-suspend.service 2>/dev/null || true)
+        case "$st" in
+            active|activating) ;;
+            *) break ;;
+        esac
+        sleep 1
+        w=$((w+1))
+    done
+    log "helper: systemd-suspend is-active='${st:-unknown}' after wait ${w}s; running restore"
+    do_restore
+    exit 0
+    ;;
+*)
+    exit 0
+    ;;
+esac
