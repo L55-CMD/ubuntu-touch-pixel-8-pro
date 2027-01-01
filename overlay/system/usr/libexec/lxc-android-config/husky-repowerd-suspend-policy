@@ -1,0 +1,77 @@
+#!/bin/sh
+# husky-repowerd-suspend-policy — apply port inactivity suspend policy via repowerd's D-Bus API.
+#
+# Evidence (2027-01-01, b6a5d30 on flash, RAM-only test):
+# - repowerd's LogindSystemPowerControl::allow_automatic_suspend() is a no-op and its default
+#   user_inactivity_normal_suspend_timeout is infinite, so screen-off never suspends by itself.
+# - Its com.lomiri.Repowerd.Settings SetInactivityBehavior("suspend", "battery", T) DOES call
+#   logind Suspend() on idle: RAM test produced real deep sleeps (74.24 s, 84.08 s) and clean
+#   s2idle fallback with full GNSS + Wi-Fi hook restoration.
+# - Setting timeouts via D-Bus is runtime-only (lost on repowerd restart), so apply it from
+#   repowerd.service.d ExecStartPost on every repowerd start.
+#
+# Policy: display-off after 60s on both battery and line-power; suspend after 120s on battery
+# only. Never set a line-power suspend timeout (leaves repowerd's default infinite timeout,
+# keeping USB/charger SSH & fastboot reachable). Exit 0 always so ExecStartPost never fails
+# repowerd.service.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+BUSCTL="${HUSKY_REPOWERD_POLICY_BUSCTL:-busctl}"
+SLEEP_CMD="${HUSKY_REPOWERD_POLICY_SLEEP_CMD:-sleep}"
+BUS_WAIT_SEC="${HUSKY_REPOWERD_POLICY_BUS_WAIT_SEC:-30}"
+DISPLAY_OFF_SEC="${HUSKY_REPOWERD_POLICY_DISPLAY_OFF_SEC:-60}"
+SUSPEND_BATTERY_SEC="${HUSKY_REPOWERD_POLICY_SUSPEND_BATTERY_SEC:-120}"
+
+DEST="com.lomiri.Repowerd.Settings"
+OBJ="/com/lomiri/Repowerd/Settings"
+IFACE="com.lomiri.Repowerd.Settings"
+
+log() {
+    echo "husky-repowerd-suspend-policy: $*"
+    logger -t husky-repowerd-suspend-policy "$*" 2>/dev/null || true
+}
+
+is_pos_int() {
+    case "${1:-}" in
+        ''|*[!0-9]*|0) return 1 ;;
+    esac
+    return 0
+}
+
+t=0
+ok=0
+while [ "$t" -lt "$BUS_WAIT_SEC" ]; do
+    if "$BUSCTL" call "$DEST" "$OBJ" org.freedesktop.DBus.Peer Ping >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    "$SLEEP_CMD" 1
+    t=$((t + 1))
+done
+
+if [ "$ok" != "1" ]; then
+    log "WARN: $DEST not on bus after ${BUS_WAIT_SEC}s; leaving repowerd defaults"
+    exit 0
+fi
+
+apply_one() {
+    action="$1"
+    supply="$2"
+    secs="$3"
+    if ! is_pos_int "$secs"; then
+        log "WARN: skipping invalid ${action} ${supply} timeout '${secs}'"
+        return 0
+    fi
+    if "$BUSCTL" call "$DEST" "$OBJ" "$IFACE" SetInactivityBehavior ssi "$action" "$supply" "$secs" >/dev/null 2>&1; then
+        log "applied inactivity ${action} ${supply}=${secs}s"
+    else
+        log "WARN: failed to set inactivity ${action} ${supply}=${secs}s"
+    fi
+    return 0
+}
+
+# Never call apply_one suspend line-power: line-power suspend timeout stays repowerd default (infinite).
+apply_one display-off battery "$DISPLAY_OFF_SEC"
+apply_one suspend battery "$SUSPEND_BATTERY_SEC"
+apply_one display-off line-power "$DISPLAY_OFF_SEC"
+exit 0
