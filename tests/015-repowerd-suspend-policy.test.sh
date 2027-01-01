@@ -13,6 +13,10 @@ fail() {
 
 [ -f "${script_src}" ] || fail "policy script missing"
 [ -x "${script_src}" ] || fail "policy script not executable"
+if git -C "${repo_root}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    mode=$(git -C "${repo_root}" ls-files -s -- "overlay/system/usr/libexec/lxc-android-config/husky-repowerd-suspend-policy" | awk '{print $1}')
+    [ "${mode}" = "100755" ] || fail "policy script git index mode is ${mode}, expected 100755 (chmod on Windows git needs update-index --chmod=+x)"
+fi
 [ -f "${dropin_src}" ] || fail "repowerd drop-in missing"
 sh -n "${script_src}" || fail "policy script sh syntax check failed"
 
